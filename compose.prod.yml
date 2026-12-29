@@ -6,6 +6,8 @@
 # volume missing, Postgres then does not start, where it would otherwise begin an empty
 # database and fill the server's own disk.
 #
+# The volume is slow for one read and fast for many at once, hence the io settings.
+#
 # The api also joins the server's `coolify` network, for the cache of zKillboard's feed that
 # KillFeed reads too.
 
@@ -20,7 +22,7 @@ services:
     image: postgres:18
     command: >-
       postgres -c shared_buffers=512MB -c effective_cache_size=4GB -c max_wal_size=2GB
-      -c random_page_cost=1.1
+      -c random_page_cost=1.1 -c effective_io_concurrency=200 -c io_workers=16
     shm_size: 256mb
     environment:
       POSTGRES_USER: mirror
