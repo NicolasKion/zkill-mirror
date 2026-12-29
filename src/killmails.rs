@@ -236,11 +236,18 @@ impl Filter {
 /// The indexes are not in any order, and whoever has a million kills would have all of them
 /// read for the newest few. So it looks back in steps, each reaching further than the last:
 /// that is short for them, and few steps for who has hardly any.
+///
+/// Each step is found first and only then put in order. Asked for both at once, Postgres
+/// takes some for more common than they are, and walks back through all killmails in order
+/// to come across them.
 pub async fn find(pool: &PgPool, filter: &Filter) -> sqlx::Result<Vec<Killmail>> {
     let mut read = pool.begin().await?;
-    sqlx::query("set local statement_timeout = '20s'")
-        .execute(&mut *read)
-        .await?;
+    for setting in [
+        "set local statement_timeout = '20s'",
+        "set local work_mem = '32MB'",
+    ] {
+        sqlx::query(setting).execute(&mut *read).await?;
+    }
     let newest: Option<i64> = sqlx::query_scalar("select max(id) from killmails")
         .fetch_one(&mut *read)
         .await?;
@@ -249,10 +256,12 @@ pub async fn find(pool: &PgPool, filter: &Filter) -> sqlx::Result<Vec<Killmail>>
     let mut ids: Vec<i64> = Vec::new();
     while upto > 0 && ids.len() < wanted {
         let from = (upto - step).max(0);
-        let mut query = QueryBuilder::<Postgres>::new("select id from killmails where id > ");
+        let mut query = QueryBuilder::<Postgres>::new(
+            "with found as materialized (select id from killmails where id > ",
+        );
         query.push_bind(from).push(" and id <= ").push_bind(upto);
         filter.push(&mut query);
-        query.push(" order by id desc limit ");
+        query.push(") select id from found order by id desc limit ");
         query.push_bind(i64::try_from(wanted - ids.len()).unwrap_or(i64::MAX));
         ids.extend(
             query
