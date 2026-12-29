@@ -1,0 +1,49 @@
+# The mirror on http://localhost:5351, with Postgres on 5451. It reads nothing from outside
+# unless asked to:
+#
+#   ARCHIVES_ENABLED=true ARCHIVES_FROM=2026-12-01 docker compose up --build -d
+#
+# FEED_ENABLED=true follows the live feed as well. In production that goes through the
+# server's cache; here it asks zKillboard itself, so leave it off unless you need it.
+name: zkill-mirror
+
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: mirror
+      POSTGRES_PASSWORD: mirror
+      POSTGRES_DB: mirror
+    ports:
+      - "127.0.0.1:5451:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mirror -h 127.0.0.1"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgres://mirror:mirror@postgres:5432/mirror
+      ARCHIVES_ENABLED: ${ARCHIVES_ENABLED:-false}
+      ARCHIVES_FROM: ${ARCHIVES_FROM:-}
+      FEED_ENABLED: ${FEED_ENABLED:-false}
+      HTTP_USER_AGENT: ${HTTP_USER_AGENT:-}
+    ports:
+      - "127.0.0.1:5351:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+
+# Docker has no ranges of its own left on a machine with many projects.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.16.78.0/24

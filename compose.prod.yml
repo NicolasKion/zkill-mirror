@@ -1,0 +1,78 @@
+# Production, deployed by Coolify from the image .github/workflows/release.yml pushes. Give
+# mirror-api the domain https://api.killmail.space; Postgres gets none.
+#
+# The database has a Hetzner volume to itself, mounted at /mnt/killmails. Its folder there
+# is made once by hand (`mkdir /mnt/killmails/postgres`) and never by Docker: with the
+# volume missing, Postgres then does not start, where it would otherwise begin an empty
+# database and fill the server's own disk.
+#
+# The api also joins the server's `coolify` network, for the cache of zKillboard's feed that
+# KillFeed reads too.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  mirror-postgres:
+    image: postgres:18
+    command: >-
+      postgres -c shared_buffers=512MB -c effective_cache_size=4GB -c max_wal_size=2GB
+      -c random_page_cost=1.1
+    shm_size: 256mb
+    environment:
+      POSTGRES_USER: mirror
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: mirror
+    volumes:
+      - type: bind
+        source: /mnt/killmails/postgres
+        target: /var/lib/postgresql
+        bind:
+          create_host_path: false
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mirror -h 127.0.0.1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    restart: unless-stopped
+    logging: *logging
+
+  mirror-api:
+    image: ghcr.io/nicolaskion/zkill-mirror:latest
+    pull_policy: always
+    environment:
+      DATABASE_URL: postgres://mirror:${POSTGRES_PASSWORD:?}@mirror-postgres:5432/mirror
+      ARCHIVES_ENABLED: ${ARCHIVES_ENABLED:-true}
+      ARCHIVES_FROM: ${ARCHIVES_FROM:-}
+      FEED_ENABLED: ${FEED_ENABLED:-true}
+      R2Z2_BASE_URL: ${R2Z2_BASE_URL:-http://r2z2-cache:8080/ephemeral}
+      HTTP_USER_AGENT: ${HTTP_USER_AGENT:-}
+      RUST_LOG: ${RUST_LOG:-info}
+    # The image has no curl; bash asks /up itself.
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - "exec 3<>/dev/tcp/127.0.0.1/3000 && printf 'GET /up HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    depends_on:
+      mirror-postgres:
+        condition: service_healthy
+    networks:
+      - default
+      - coolify
+    restart: unless-stopped
+    logging: *logging
+
+networks:
+  coolify:
+    external: true

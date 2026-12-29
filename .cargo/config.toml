@@ -1,0 +1,3 @@
+# The integration tests share one database and empty its tables.
+[env]
+RUST_TEST_THREADS = "1"
