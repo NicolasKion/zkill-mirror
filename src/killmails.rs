@@ -178,6 +178,8 @@ pub const PER_PAGE: usize = 200;
 /// How many ids are searched first, and how much further each step reaches than the last.
 const FIRST_STEP: i64 = 50_000;
 const FURTHER: i64 = 4;
+/// How many ids are one period in the indexes, which have `id / 500000`.
+const PERIOD: i64 = 500_000;
 
 const VICTIM: &str = "array[character_id, corporation_id, alliance_id, \
                       ship_type_id::bigint, solar_system_id::bigint] @> ";
@@ -231,11 +233,27 @@ impl Filter {
     }
 }
 
+/// How many ids to search next, after `found` in the newest `searched`: no more than twice
+/// what the rest should take at that rate. But always as many as so far, so that it is a
+/// dozen steps at most, also when there are no more to find.
+fn further(step: i64, searched: i64, found: usize, wanted: usize) -> i64 {
+    let step = step.saturating_mul(FURTHER);
+    let left = i64::try_from(wanted.saturating_sub(found)).unwrap_or(i64::MAX);
+    match i64::try_from(found) {
+        Ok(found) if found > 0 => {
+            let rest = (searched / found).saturating_mul(left.saturating_mul(2));
+            step.min(rest.max(searched))
+        }
+        _ => step,
+    }
+}
+
 /// The killmails `filter` is about, newest first.
 ///
 /// The indexes are not in any order, and whoever has a million kills would have all of them
 /// read for the newest few. So it looks back in steps, each reaching further than the last:
-/// that is short for them, and few steps for who has hardly any.
+/// that is short for them, and few steps for who has hardly any. The indexes know which
+/// period a killmail is from, so a step only reads what is from there.
 ///
 /// Each step is found first and only then put in order. Asked for both at once, Postgres
 /// takes some for more common than they are, and walks back through all killmails in order
@@ -260,6 +278,11 @@ pub async fn find(pool: &PgPool, filter: &Filter) -> sqlx::Result<Vec<Killmail>>
             "with found as materialized (select id from killmails where id > ",
         );
         query.push_bind(from).push(" and id <= ").push_bind(upto);
+        let periods: Vec<i64> = ((from + 1) / PERIOD..=upto / PERIOD).collect();
+        query
+            .push(" and id / 500000 = any(")
+            .push_bind(periods)
+            .push(")");
         filter.push(&mut query);
         query.push(") select id from found order by id desc limit ");
         query.push_bind(i64::try_from(wanted - ids.len()).unwrap_or(i64::MAX));
@@ -270,7 +293,7 @@ pub async fn find(pool: &PgPool, filter: &Filter) -> sqlx::Result<Vec<Killmail>>
                 .await?,
         );
         upto = from;
-        step = step.saturating_mul(FURTHER);
+        step = further(step, newest.unwrap_or_default() - upto, ids.len(), wanted);
     }
     let page = ids.get(wanted - PER_PAGE..).unwrap_or_default();
     sqlx::query_as(
@@ -294,6 +317,24 @@ mod tests {
             "attackers": attackers,
         });
         is_solo(&serde_json::from_value(esi).expect("a killmail"))
+    }
+
+    #[test]
+    fn steps_reach_no_further_than_they_have_to() {
+        // Nothing yet: ever further.
+        assert_eq!(further(50_000, 50_000, 0, 200), 200_000);
+        // Half of it in 250,000 ids, so the rest is most likely in as many.
+        assert_eq!(further(200_000, 250_000, 100, 200), 500_000);
+        assert_eq!(further(50_000, 50_000, 10, 200), 200_000);
+        // Even when only one is left to find, which there may not be.
+        assert_eq!(further(200_000, 250_000, 199, 200), 250_000);
+        let (mut step, mut searched, mut steps) = (FIRST_STEP, FIRST_STEP, 1);
+        while searched < 150_000_000 {
+            step = further(step, searched, 199, 200);
+            searched += step;
+            steps += 1;
+        }
+        assert_eq!(steps, 13);
     }
 
     #[test]
