@@ -4,10 +4,14 @@
 
 use std::collections::HashMap;
 use std::io::Read as _;
+use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::StatusCode;
 use sqlx::PgPool;
 use time::{Date, macros::format_description};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::killmails::{self, EsiKillmail, Killmail, Zkb};
@@ -15,8 +19,11 @@ use crate::source::{RETRY, Source, retry_after, throttled};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// Between two days: they are read one at a time, and nobody waits for the last of them.
-const PAUSE: Duration = Duration::from_millis(500);
+/// How many days are read at once. Nearly all of the time goes into unpacking them, a core
+/// for each, and the rest of the server wants some too.
+const AT_ONCE: usize = 6;
+/// How many of them are downloaded at once: what EVE Ref's own examples do.
+const DOWNLOADS: usize = 2;
 /// How often the counts are looked at again.
 const AGAIN: Duration = Duration::from_hours(6);
 
@@ -67,21 +74,40 @@ async fn pending(pool: &PgPool, source: &Source, from: Date) -> Result<Vec<(Date
     Ok(days)
 }
 
-enum Imported {
-    Kept(usize),
-    Nothing,
-    Throttled(Option<Duration>),
+/// A day's archive. `None` when there is none.
+async fn download(source: &Source, day: Date) -> Result<Option<Vec<u8>>, Error> {
+    let url = format!("{}/{}/killmails-{day}.tar.bz2", source.archives, day.year());
+    let mut refused = 0;
+    loop {
+        let answer = source.http.get(&url).send().await?;
+        match answer.status() {
+            StatusCode::NOT_FOUND => return Ok(None),
+            StatusCode::TOO_MANY_REQUESTS => {
+                refused += 1;
+                let wait = throttled(refused, retry_after(&answer));
+                tracing::warn!(%day, wait = wait.as_secs(), "EVE Ref asks to slow down");
+                tokio::time::sleep(wait).await;
+            }
+            _ => return Ok(Some(answer.error_for_status()?.bytes().await?.into())),
+        }
+    }
 }
 
-async fn import(pool: &PgPool, source: &Source, day: Date, count: i32) -> Result<Imported, Error> {
-    let url = format!("{}/{}/killmails-{day}.tar.bz2", source.archives, day.year());
-    let answer = source.http.get(url).send().await?;
-    match answer.status().as_u16() {
-        404 => return Ok(Imported::Nothing),
-        429 => return Ok(Imported::Throttled(retry_after(&answer))),
-        _ => {}
-    }
-    let bytes = answer.error_for_status()?.bytes().await?;
+/// Read one day and keep it. Returns how many were kept, `None` when there is no archive.
+async fn import(
+    pool: &PgPool,
+    source: &Source,
+    downloads: &Semaphore,
+    (day, count): (Date, i32),
+) -> Result<Option<usize>, Error> {
+    let bytes = {
+        // Kept while told to slow down as well, so the others do not ask on.
+        let _turn = downloads.acquire().await?;
+        download(source, day).await?
+    };
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
     let kept = tokio::task::spawn_blocking(move || read(&bytes)).await??;
     killmails::store(pool, &kept).await?;
     sqlx::query(
@@ -94,7 +120,7 @@ async fn import(pool: &PgPool, source: &Source, day: Date, count: i32) -> Result
     .bind(i32::try_from(kept.len())?)
     .execute(pool)
     .await?;
-    Ok(Imported::Kept(kept.len()))
+    Ok(Some(kept.len()))
 }
 
 /// Read every day that is missing or has changed, once. Returns how many were read.
@@ -106,40 +132,51 @@ pub async fn catch_up(
     from: Date,
     stop: &CancellationToken,
 ) -> Result<usize, Error> {
-    let days = pending(pool, source, from).await?;
-    if !days.is_empty() {
+    let mut days = pending(pool, source, from).await?.into_iter();
+    if days.len() > 0 {
         tracing::info!(days = days.len(), "archives to read");
     }
-    let (mut read, mut refused, mut failed) = (0, 0, false);
-    let mut days = days.into_iter().peekable();
-    while let Some((day, count)) = days.peek().copied() {
-        let wait = match import(pool, source, day, count).await {
-            Ok(Imported::Throttled(asked)) => {
-                refused += 1;
-                let wait = throttled(refused, asked);
-                tracing::warn!(%day, wait = wait.as_secs(), "EVE Ref asks to slow down");
-                if pause(stop, wait).await {
-                    return Ok(read);
+    let downloads = Arc::new(Semaphore::new(DOWNLOADS));
+    // Dropped when it is time to stop, and what is under way with it: a day only counts once
+    // all of it is kept.
+    let mut running = JoinSet::new();
+    let (mut read, mut failed) = (0, false);
+    loop {
+        while running.len() < AT_ONCE
+            && let Some(next) = days.next()
+        {
+            let (pool, source) = (pool.clone(), source.clone());
+            let downloads = Arc::clone(&downloads);
+            let more = days.len() > 0;
+            running.spawn(async move {
+                let result = import(&pool, &source, &downloads, next).await;
+                if let Err(err) = &result {
+                    // It stays missing, and is tried again with the next round. The place is
+                    // kept for a while, so that they do not all fail at once.
+                    tracing::warn!(day = %next.0, error = %err, "archive not read");
+                    if more {
+                        tokio::time::sleep(RETRY).await;
+                    }
                 }
-                continue;
-            }
-            Ok(Imported::Kept(kept)) => {
-                tracing::info!(%day, kept, left = days.len() - 1, "archive read");
-                read += 1;
-                PAUSE
-            }
-            Ok(Imported::Nothing) => PAUSE,
-            // The day stays missing, and is tried again with the next round.
-            Err(err) => {
-                tracing::warn!(%day, error = %err, "archive not read");
-                failed = true;
-                RETRY
-            }
+                (next.0, result)
+            });
+        }
+        let done = tokio::select! {
+            () = stop.cancelled() => return Ok(read),
+            done = running.join_next() => done,
         };
-        refused = 0;
-        days.next();
-        if days.peek().is_some() && pause(stop, wait).await {
-            return Ok(read);
+        match done {
+            None => break,
+            Some(Ok((day, Ok(Some(kept))))) => {
+                tracing::info!(%day, kept, left = days.len() + running.len(), "archive read");
+                read += 1;
+            }
+            Some(Ok((_, Ok(None)))) => {}
+            Some(Ok((_, Err(_)))) => failed = true,
+            Some(Err(err)) => {
+                tracing::error!(error = %err, "reading an archive broke off");
+                failed = true;
+            }
         }
     }
     if !failed {
