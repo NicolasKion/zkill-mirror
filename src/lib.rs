@@ -17,7 +17,12 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 pub async fn connect(url: &str) -> Result<PgPool, Box<dyn std::error::Error + Send + Sync>> {
     // Everything here can be read again from where it came, so a commit need not wait for
     // the disk.
-    let options = PgConnectOptions::from_str(url)?.options([("synchronous_commit", "off")]);
+    let options = PgConnectOptions::from_str(url)?.options([
+        ("synchronous_commit", "off"),
+        // A lookup is planned for who is asked about. The plan that is to suit everybody,
+        // which Postgres turns to after a few times, reads far too much for most.
+        ("plan_cache_mode", "force_custom_plan"),
+    ]);
     let pool = PgPoolOptions::new()
         .max_connections(10)
         .acquire_timeout(Duration::from_secs(10))
